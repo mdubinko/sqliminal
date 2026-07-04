@@ -262,6 +262,46 @@ python3 cli/sqliminal.py --run select - --schema "$schema" --fields hostname,bra
 python3 cli/sqliminal.py --run distinct -
 ```
 
+## Program Counter
+
+`sqliminal pc` makes "the filesystem is the program counter" concrete. It reads
+a plan written in the recipe format from [SPEC.md](SPEC.md), inspects the
+working directory, and reports how far the plan has executed.
+
+```text
+derive candidate-step-1
+from all-hosts
+except excluded
+
+derive candidate-rekick
+from candidate-step-1
+intersect responsive
+```
+
+```sh
+python3 cli/sqliminal.py pc rekick.plan
+```
+
+```text
+Plan: rekick.plan
+
+done     all-hosts
+done     excluded
+done     responsive
+done     candidate-step-1    all-hosts EXCEPT excluded
+missing  candidate-rekick    candidate-step-1 INTERSECT responsive
+
+Next:
+  sqliminal intersect candidate-step-1 responsive -o candidate-rekick
+```
+
+Each `derive` block names one output, one `from` input, and one operation
+(`intersect`, `except`, `union`, `union-all`, `distinct`, or `normalize`).
+`pc` is read-only. It reports derived outputs as `done`, `missing`, or `stale`
+(older than an input), lists leftover `.sqliminal.tmp.*` files, and exits 0
+when everything is fresh, 1 when work remains, and 2 when the next step is
+blocked on a missing source file.
+
 ## Current State
 
 This repository currently contains:

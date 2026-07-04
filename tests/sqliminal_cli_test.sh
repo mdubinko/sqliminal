@@ -272,3 +272,56 @@ assert_fails "count-by rejects injected field arguments" \
   "$sqliminal" count-by a --field '1 }; system("id"); {'
 assert_fails "limit rejects negative row counts" \
   "$sqliminal" limit hosts.tsv --rows -1
+
+cat > rekick.plan <<'EOF'
+derive only-a
+from a
+except b
+
+derive only-a-unique
+from only-a
+distinct
+EOF
+
+rm -f only-a only-a-unique
+status=0
+"$sqliminal" pc rekick.plan > pc-out || status=$?
+test "$status" -eq 1
+grep -E '^done +a$' pc-out >/dev/null
+grep -E '^missing +only-a ' pc-out >/dev/null
+grep 'sqliminal except a b -o only-a' pc-out >/dev/null
+pass "pc reports missing outputs and the next command"
+
+"$sqliminal" --run except a b -o only-a
+"$sqliminal" --run distinct only-a -o only-a-unique
+"$sqliminal" pc rekick.plan > pc-out
+grep -E '^done +only-a-unique ' pc-out >/dev/null
+grep 'All derived outputs exist and are fresh' pc-out >/dev/null
+pass "pc exits 0 when every output is fresh"
+
+touch -t 202001010000 only-a
+status=0
+"$sqliminal" pc rekick.plan > pc-out || status=$?
+test "$status" -eq 1
+grep -E '^stale +only-a ' pc-out >/dev/null
+grep 'sqliminal except a b -o only-a' pc-out >/dev/null
+pass "pc flags outputs older than their inputs as stale"
+
+cat > blocked.plan <<'EOF'
+derive never
+from no-such-source
+distinct
+EOF
+status=0
+"$sqliminal" pc blocked.plan > pc-out || status=$?
+test "$status" -eq 2
+grep 'Blocked: never needs missing input(s): no-such-source' pc-out >/dev/null
+pass "pc exits 2 when the next step is blocked on a missing source"
+
+touch .sqliminal.tmp.leftover.abc123
+"$sqliminal" pc rekick.plan > pc-out || true
+grep '\.sqliminal\.tmp\.leftover\.abc123' pc-out >/dev/null
+rm -f .sqliminal.tmp.leftover.abc123
+pass "pc lists stale temp files"
+
+assert_fails "pc rejects a malformed plan" sh -c 'printf "except b\n" > bad.plan && exec "$0" pc bad.plan' "$sqliminal"

@@ -207,6 +207,137 @@ def compile_limit(args: argparse.Namespace) -> Plan:
     return Plan(emit(f"head -n {args.rows}{input_arg(args.input)}", args.output))
 
 
+SINGLE_INPUT_PLAN_OPS = {"distinct", "normalize"}
+MULTI_INPUT_PLAN_OPS = {"intersect", "except", "union", "union-all"}
+
+
+@dataclass(frozen=True)
+class Derivation:
+    output: str
+    op: str
+    inputs: list[str]
+
+    def command(self) -> str:
+        arguments = " ".join(q(path) for path in self.inputs)
+        return f"sqliminal {self.op} {arguments} -o {q(self.output)}"
+
+    def describe(self) -> str:
+        label = self.op.replace("-", " ").upper()
+        if len(self.inputs) == 1:
+            return f"{label} {self.inputs[0]}"
+        return f" {label} ".join(self.inputs)
+
+
+def parse_plan(path: str) -> list[Derivation]:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw_lines = handle.read().splitlines()
+    except OSError as error:
+        raise SystemExit(f"pc: cannot read plan: {error}")
+
+    derivations: list[Derivation] = []
+    output: str | None = None
+    op: str | None = None
+    inputs: list[str] = []
+
+    def flush(line_number: int) -> None:
+        nonlocal output, op, inputs
+        if output is None:
+            return
+        if op is None or not inputs:
+            raise SystemExit(f"{path}:{line_number}: derive {output} has no complete operation")
+        derivations.append(Derivation(output, op, inputs))
+        output, op, inputs = None, None, []
+
+    for line_number, raw in enumerate(raw_lines, start=1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            flush(line_number)
+            continue
+        word, _, rest = line.partition(" ")
+        arguments = rest.split()
+        if word == "derive":
+            flush(line_number)
+            if len(arguments) != 1:
+                raise SystemExit(f"{path}:{line_number}: derive takes exactly one output name")
+            output = arguments[0]
+        elif output is None:
+            raise SystemExit(f"{path}:{line_number}: expected 'derive <output>' before '{line}'")
+        elif word == "from":
+            if len(arguments) != 1 or inputs:
+                raise SystemExit(f"{path}:{line_number}: from takes exactly one input and must come first")
+            inputs.append(arguments[0])
+        elif word in SINGLE_INPUT_PLAN_OPS or word in MULTI_INPUT_PLAN_OPS:
+            if op is not None:
+                raise SystemExit(f"{path}:{line_number}: derive {output} already has an operation")
+            if not inputs:
+                raise SystemExit(f"{path}:{line_number}: '{word}' needs a preceding 'from' line")
+            if word in SINGLE_INPUT_PLAN_OPS and arguments:
+                raise SystemExit(f"{path}:{line_number}: '{word}' takes no arguments")
+            if word in MULTI_INPUT_PLAN_OPS and not arguments:
+                raise SystemExit(f"{path}:{line_number}: '{word}' needs at least one input")
+            op = word
+            inputs.extend(arguments)
+        else:
+            raise SystemExit(f"{path}:{line_number}: unknown plan line '{line}'")
+    flush(len(raw_lines) + 1)
+    return derivations
+
+
+def run_pc(args: argparse.Namespace) -> int:
+    derivations = parse_plan(args.plan)
+    if not derivations:
+        raise SystemExit(f"pc: no derivations in {args.plan}")
+
+    derived_names = {derivation.output for derivation in derivations}
+    sources: list[str] = []
+    for derivation in derivations:
+        for name in derivation.inputs:
+            if name not in derived_names and name not in sources:
+                sources.append(name)
+
+    rows: list[tuple[str, str, str]] = []
+    for name in sources:
+        rows.append(("done" if os.path.exists(name) else "missing", name, ""))
+
+    statuses: dict[str, str] = {}
+    for derivation in derivations:
+        if not os.path.exists(derivation.output):
+            status = "missing"
+        else:
+            existing = [name for name in derivation.inputs if os.path.exists(name)]
+            newest_input = max((os.path.getmtime(name) for name in existing), default=None)
+            output_time = os.path.getmtime(derivation.output)
+            status = "stale" if newest_input is not None and output_time < newest_input else "done"
+        statuses[derivation.output] = status
+        rows.append((status, derivation.output, derivation.describe()))
+
+    name_width = max(len(name) for _, name, _ in rows) + 2
+    print(f"Plan: {args.plan}\n")
+    for status, name, description in rows:
+        print(f"{status:<9}{name:<{name_width}}{description}".rstrip())
+
+    stale_temps = sorted(name for name in os.listdir(".") if name.startswith(".sqliminal.tmp."))
+    if stale_temps:
+        print("\nStale temp files:")
+        for name in stale_temps:
+            print(f"  {name}")
+
+    next_step = next(
+        (derivation for derivation in derivations if statuses[derivation.output] != "done"),
+        None,
+    )
+    if next_step is None:
+        print("\nAll derived outputs exist and are fresh.")
+        return 0
+    missing_inputs = [name for name in next_step.inputs if not os.path.exists(name)]
+    if missing_inputs:
+        print(f"\nBlocked: {next_step.output} needs missing input(s): {', '.join(missing_inputs)}")
+        return 2
+    print(f"\nNext:\n  {next_step.command()}")
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sqliminal")
     parser.add_argument("--run", action="store_true", help="execute the compiled shell")
@@ -279,12 +410,19 @@ def build_parser() -> argparse.ArgumentParser:
     subparser.add_argument("--rows", required=True, type=int)
     add_output(subparser)
 
+    subparser = subparsers.add_parser("pc")
+    subparser.add_argument("plan")
+    subparser.set_defaults(action=run_pc)
+
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    action = getattr(args, "action", None)
+    if action is not None:
+        return action(args)
     plan = args.compiler(args)
     script = plan.script()
     if args.run:
