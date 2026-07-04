@@ -325,3 +325,70 @@ rm -f .sqliminal.tmp.leftover.abc123
 pass "pc lists stale temp files"
 
 assert_fails "pc rejects a malformed plan" sh -c 'printf "except b\n" > bad.plan && exec "$0" pc bad.plan' "$sqliminal"
+
+schema='fields=hostname,role,branch,kernel,ticket,lifecycle; key=hostname; delimiter=tab; null=-'
+
+"$sqliminal" --run select hosts.tsv --schema "$schema" --fields hostname,role -o named-select.tsv
+cat > expected <<'EOF'
+host-a	worker
+host-b	master
+host-c	worker
+host-d	worker
+EOF
+assert_file "select resolves schema field names" named-select.tsv expected
+
+"$sqliminal" --run where hosts.tsv --schema "$schema" \
+  --expr 'lifecycle == "managed" && ticket == "-"' -o named-where.tsv
+cat > expected <<'EOF'
+host-a	worker	main	5.10	-	managed
+host-d	worker	exp	6.1	-	managed
+EOF
+assert_file "where rewrites schema field names in expressions" named-where.tsv expected
+
+"$sqliminal" --run where hosts.tsv --schema "$schema" --expr 'role == "role"' -o quoted-where.tsv
+assert_file "where leaves quoted strings untouched" quoted-where.tsv empty
+
+"$sqliminal" --run count-by hosts.tsv --schema "$schema" --field branch -o named-counts
+sed 's/^ *//' named-counts > named-counts.stripped
+cat > expected <<'EOF'
+1 dev
+1 exp
+2 main
+EOF
+assert_file "count-by resolves a schema field name" named-counts.stripped expected
+
+"$sqliminal" --run order hosts.tsv --schema "$schema" --by role,branch -o named-order.tsv
+cat > expected <<'EOF'
+host-b	master	dev	5.15	T123	managed
+host-d	worker	exp	6.1	-	managed
+host-a	worker	main	5.10	-	managed
+host-c	worker	main	5.10	-	decom
+EOF
+assert_file "order resolves schema field names" named-order.tsv expected
+
+cat > hosts.schema <<'EOF'
+relation hosts
+file hosts.tsv
+delimiter tab
+fields hostname role branch kernel ticket lifecycle
+key hostname
+sorted_by hostname
+null -
+EOF
+"$sqliminal" --run select hosts.tsv --schema-file hosts.schema --fields hostname,branch -o file-select.tsv
+cat > expected <<'EOF'
+host-a	main
+host-b	dev
+host-c	main
+host-d	exp
+EOF
+assert_file "select resolves fields from a schema file" file-select.tsv expected
+
+assert_fails "select rejects unknown schema field names" \
+  "$sqliminal" select hosts.tsv --schema "$schema" --fields hostname,rolle
+assert_fails "schema and schema-file are mutually exclusive" \
+  "$sqliminal" select hosts.tsv --schema "$schema" --schema-file hosts.schema --fields hostname
+assert_fails "non-tab delimiters are rejected" \
+  "$sqliminal" select hosts.tsv --schema 'fields=a,b; delimiter=comma' --fields a
+assert_fails "schema key must be a declared field" \
+  "$sqliminal" select hosts.tsv --schema 'fields=a,b; key=c' --fields a

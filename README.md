@@ -152,9 +152,9 @@ host-d
 EOF
 ```
 
-Describe the table schema. The current prototype still uses positional fields,
-but the intended domain language can carry this schema inline, from a file, or
-from standard input:
+Describe the table schema. `select`, `where`, `count-by`, and `order` accept it
+inline with `--schema`, from a file with `--schema-file`, or from standard
+input with `--schema -`; positional fields keep working without one:
 
 ```sh
 schema='fields=hostname,role,branch,kernel,ticket,lifecycle; key=hostname; delimiter=tab; null=-'
@@ -252,7 +252,7 @@ host-c	main
 host-d	exp
 ```
 
-The schema-aware form should eventually read more like:
+The schema-aware form works today:
 
 ```sh
 python3 cli/sqliminal.py --run where hosts.tsv \

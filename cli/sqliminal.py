@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -35,8 +36,116 @@ def q(value: str) -> str:
 
 def field_number(value: str, context: str) -> str:
     if not value.isdigit() or int(value) == 0:
-        raise SystemExit(f"{context}: field references must be positive integers")
+        raise SystemExit(
+            f"{context}: '{value}' is not a positive field number; pass --schema to use field names"
+        )
     return value
+
+
+@dataclass(frozen=True)
+class Schema:
+    fields: list[str]
+    key: str | None = None
+    delimiter: str = "tab"
+    null: str = "-"
+
+    def position(self, name: str, context: str) -> str:
+        if name.isdigit():
+            return field_number(name, context)
+        if name in self.fields:
+            return str(self.fields.index(name) + 1)
+        raise SystemExit(
+            f"{context}: unknown field '{name}' (schema fields: {', '.join(self.fields)})"
+        )
+
+
+def build_schema(entries: dict[str, str], source: str) -> Schema:
+    if "fields" not in entries:
+        raise SystemExit(f"{source}: schema must declare fields")
+    fields = entries.pop("fields").replace(",", " ").split()
+    if not fields:
+        raise SystemExit(f"{source}: schema fields may not be empty")
+    schema = Schema(
+        fields,
+        key=entries.pop("key", None),
+        delimiter=entries.pop("delimiter", "tab"),
+        null=entries.pop("null", "-"),
+    )
+    entries.pop("relation", None)
+    entries.pop("file", None)
+    entries.pop("sorted_by", None)
+    if entries:
+        raise SystemExit(f"{source}: unknown schema entries: {', '.join(sorted(entries))}")
+    if schema.delimiter != "tab":
+        raise SystemExit(f"{source}: this sketch only supports 'delimiter tab'")
+    if schema.key is not None and schema.key not in schema.fields:
+        raise SystemExit(f"{source}: key '{schema.key}' is not a declared field")
+    return schema
+
+
+def parse_schema_string(text: str) -> Schema:
+    entries: dict[str, str] = {}
+    for part in text.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        name, separator, value = part.partition("=")
+        if not separator:
+            raise SystemExit(f"--schema: expected name=value, got '{part}'")
+        entries[name.strip()] = value.strip()
+    return build_schema(entries, "--schema")
+
+
+def parse_schema_file(path: str) -> Schema:
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError as error:
+        raise SystemExit(f"--schema-file: cannot read schema: {error}")
+    entries: dict[str, str] = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, _, value = line.partition(" ")
+        entries[name] = value.strip()
+    return build_schema(entries, path)
+
+
+def resolve_schema(args: argparse.Namespace) -> Schema | None:
+    text = getattr(args, "schema", None)
+    path = getattr(args, "schema_file", None)
+    if text and path:
+        raise SystemExit("use either --schema or --schema-file, not both")
+    if text == "-":
+        if getattr(args, "input", None) == "-":
+            raise SystemExit("--schema - and input - cannot both read standard input")
+        text = sys.stdin.read()
+    if text:
+        return parse_schema_string(text)
+    if path:
+        return parse_schema_file(path)
+    return None
+
+
+def field_ref(name: str, schema: Schema | None, context: str) -> str:
+    if schema is None or name.isdigit():
+        return field_number(name, context)
+    return schema.position(name, context)
+
+
+def substitute_expr_fields(expr: str, schema: Schema) -> str:
+    # Rewrite bare schema field names to $N, leaving double-quoted string
+    # literals and unknown identifiers (awk builtins, functions) untouched.
+    pattern = re.compile(r'"[^"]*"|[A-Za-z_][A-Za-z0-9_]*')
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith('"') or token not in schema.fields:
+            return token
+        return f"${schema.position(token, 'where')}"
+
+    return pattern.sub(replace, expr)
 
 
 def tmp_template(output: str) -> str:
@@ -147,15 +256,18 @@ def compile_validate(args: argparse.Namespace) -> Plan:
 
 
 def compile_select(args: argparse.Namespace) -> Plan:
+    schema = resolve_schema(args)
     fields = [field.strip() for field in args.fields.split(",") if field.strip()]
     if not fields:
         raise SystemExit("select: --fields must name at least one field")
-    prints = ", ".join(f"${field_number(name, 'select')}" for name in fields)
+    prints = ", ".join(f"${field_ref(name, schema, 'select')}" for name in fields)
     return Plan(emit(f"awk -F '\\t' 'BEGIN {{ OFS=\"\\t\" }} {{ print {prints} }}'{input_arg(args.input)}", args.output))
 
 
 def compile_where(args: argparse.Namespace) -> Plan:
-    return Plan(emit(f"awk -F '\\t' {q(args.expr + ' { print $0 }')}{input_arg(args.input)}", args.output))
+    schema = resolve_schema(args)
+    expr = substitute_expr_fields(args.expr, schema) if schema else args.expr
+    return Plan(emit(f"awk -F '\\t' {q(expr + ' { print $0 }')}{input_arg(args.input)}", args.output))
 
 
 def compile_join(args: argparse.Namespace) -> Plan:
@@ -189,14 +301,16 @@ def compile_left_join(args: argparse.Namespace) -> Plan:
 
 
 def compile_count_by(args: argparse.Namespace) -> Plan:
-    count_field = field_number(args.field, "count-by")
+    schema = resolve_schema(args)
+    count_field = field_ref(args.field, schema, "count-by")
     return Plan(emit(f"awk -F '\\t' '{{ print ${count_field} }}'{input_arg(args.input)} | LC_ALL=C sort | uniq -c", args.output))
 
 
 def compile_order(args: argparse.Namespace) -> Plan:
+    schema = resolve_schema(args)
     keys = []
     for key in args.by.split(","):
-        key = field_number(key.strip(), "order")
+        key = field_ref(key.strip(), schema, "order")
         keys.append(f"-k{key},{key}")
     return Plan(emit(f"LC_ALL=C sort -t {TAB} {' '.join(keys)}{input_arg(args.input)}", args.output))
 
@@ -346,6 +460,10 @@ def build_parser() -> argparse.ArgumentParser:
     def add_output(subparser: argparse.ArgumentParser) -> None:
         subparser.add_argument("-o", "--output")
 
+    def add_schema(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument("--schema", help="inline schema: 'fields=a,b,c; key=a; delimiter=tab; null=-'")
+        subparser.add_argument("--schema-file", help="schema file in the SPEC.md line format")
+
     def register(name: str, compiler: Callable[[argparse.Namespace], Plan]) -> argparse.ArgumentParser:
         subparser = subparsers.add_parser(name)
         subparser.set_defaults(compiler=compiler)
@@ -378,11 +496,13 @@ def build_parser() -> argparse.ArgumentParser:
     subparser = register("select", compile_select)
     subparser.add_argument("input")
     subparser.add_argument("--fields", required=True)
+    add_schema(subparser)
     add_output(subparser)
 
     subparser = register("where", compile_where)
     subparser.add_argument("input")
     subparser.add_argument("--expr", required=True)
+    add_schema(subparser)
     add_output(subparser)
 
     for name, compiler in [("join", compile_join), ("left-join", compile_left_join)]:
@@ -398,11 +518,13 @@ def build_parser() -> argparse.ArgumentParser:
     subparser = register("count-by", compile_count_by)
     subparser.add_argument("input")
     subparser.add_argument("--field", required=True)
+    add_schema(subparser)
     add_output(subparser)
 
     subparser = register("order", compile_order)
     subparser.add_argument("input")
     subparser.add_argument("--by", required=True)
+    add_schema(subparser)
     add_output(subparser)
 
     subparser = register("limit", compile_limit)
