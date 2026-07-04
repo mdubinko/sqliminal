@@ -166,12 +166,14 @@ EOF
 join -t "$(printf '\t')" -1 1 -2 1 -v 1 hosts.tsv role_info.tsv > actual
 assert_file "unmatched reports left rows with no right key" actual expected
 
-{
-  printf '%4d %s\n' 1 dev
-  printf '%4d %s\n' 1 exp
-  printf '%4d %s\n' 2 main
-} > expected
-awk -F '\t' '{ print $3 }' hosts.tsv | sort | uniq -c > actual
+# POSIX leaves uniq -c count padding unspecified (BSD and GNU differ),
+# so strip leading blanks before comparing.
+cat > expected <<'EOF'
+1 dev
+1 exp
+2 main
+EOF
+awk -F '\t' '{ print $3 }' hosts.tsv | sort | uniq -c | sed 's/^ *//' > actual
 assert_file "count-by maps to sort plus uniq -c" actual expected
 
 cat > expected <<'EOF'
@@ -190,20 +192,19 @@ EOF
 head -2 hosts.tsv > actual
 assert_file "limit maps to head" actual expected
 
-grep -v '^$' repeated | sort -u > actual
+awk '/./' repeated | sort -u > actual
 cat > expected <<'EOF'
 alpha
 bravo
 EOF
 assert_file "normalize for set removes duplicates and sorts" actual expected
 
+awk '/./' empty | sort -u > actual
+assert_file "normalize of an empty relation is empty" actual empty
+
 sort -c a
 assert_fails "validation catches unsorted set input" sort -c unsorted
 
-cat > expected <<'EOF'
-alpha
-charlie
-EOF
 comm -23 a b | comm -12 - b > actual
 assert_file "property: (A except B) intersect B is empty" actual empty
 

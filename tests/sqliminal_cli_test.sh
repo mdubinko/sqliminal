@@ -11,8 +11,32 @@ trap 'rm -rf "$tmp_root"' EXIT INT TERM
 mkdir -p "$tmp_root"
 cd "$tmp_root"
 
+fail() {
+  printf 'not ok - %s\n' "$1" >&2
+  exit 1
+}
+
 pass() {
   printf 'ok - %s\n' "$1"
+}
+
+assert_fails() {
+  name="$1"
+  shift
+
+  if "$@" >/dev/null 2>&1; then
+    fail "$name"
+  fi
+
+  pass "$name"
+}
+
+assert_no_temp_files() {
+  if ls .sqliminal.tmp.* >/dev/null 2>&1; then
+    fail "$1"
+  fi
+
+  pass "$1"
 }
 
 assert_file() {
@@ -58,6 +82,33 @@ host-a
 host-c
 host-d
 EOF
+
+cat > role_info.tsv <<'EOF'
+host-a	rack-1
+host-b	rack-2
+host-e	rack-3
+EOF
+
+cat > unsorted <<'EOF'
+bravo
+alpha
+charlie
+EOF
+
+cat > dupes <<'EOF'
+alpha
+alpha
+bravo
+EOF
+
+cat > repeated <<'EOF'
+bravo
+
+alpha
+bravo
+EOF
+
+: > empty
 
 "$sqliminal" intersect a b -o both > plan.sh
 grep 'comm -12 a b > "$tmp"' plan.sh >/dev/null
@@ -132,9 +183,92 @@ cat workers | "$sqliminal" --run join hosts.tsv - --fields 1.1,1.2 > worker-role
 assert_file "join accepts stdin for one side" worker-roles-stdout.tsv expected
 
 "$sqliminal" --run count-by hosts.tsv --field 3 -o branch-counts
-{
-  printf '%4d %s\n' 1 dev
-  printf '%4d %s\n' 1 exp
-  printf '%4d %s\n' 2 main
-} > expected
-assert_file "count-by --run groups values" branch-counts expected
+# POSIX leaves uniq -c count padding unspecified (BSD and GNU differ),
+# so strip leading blanks before comparing.
+sed 's/^ *//' branch-counts > branch-counts.stripped
+cat > expected <<'EOF'
+1 dev
+1 exp
+2 main
+EOF
+assert_file "count-by --run groups values" branch-counts.stripped expected
+
+"$sqliminal" --run distinct dupes -o distinct-out
+cat > expected <<'EOF'
+alpha
+bravo
+EOF
+assert_file "distinct --run removes duplicates" distinct-out expected
+
+"$sqliminal" --run normalize repeated -o normalized
+cat > expected <<'EOF'
+alpha
+bravo
+EOF
+assert_file "normalize --run drops empty lines, sorts, dedupes" normalized expected
+
+"$sqliminal" --run normalize empty -o normalized-empty
+assert_file "normalize --run of empty relation is empty" normalized-empty empty
+
+"$sqliminal" --run union-all a b -o all-rows
+cat a b > expected
+assert_file "union-all --run preserves duplicates and order" all-rows expected
+
+"$sqliminal" --run left-join hosts.tsv role_info.tsv --fields 1.1,1.2,2.2 -o hosts-racks.tsv
+cat > expected <<'EOF'
+host-a	worker	rack-1
+host-b	master	rack-2
+host-c	worker	-
+host-d	worker	-
+EOF
+assert_file "left-join --run fills unmatched rows with null sentinel" hosts-racks.tsv expected
+
+"$sqliminal" --run order hosts.tsv --by 2,3 -o by-role.tsv
+cat > expected <<'EOF'
+host-b	master	dev	5.15	T123	managed
+host-d	worker	exp	6.1	-	managed
+host-a	worker	main	5.10	-	managed
+host-c	worker	main	5.10	-	decom
+EOF
+assert_file "order --run sorts by multiple keys" by-role.tsv expected
+
+"$sqliminal" --run limit hosts.tsv --rows 2 -o first-two.tsv
+head -n 2 hosts.tsv > expected
+assert_file "limit --run truncates rows" first-two.tsv expected
+
+"$sqliminal" --run validate a --sorted --unique
+pass "validate --run accepts a sorted unique relation"
+
+printf 'x\ny\n' | "$sqliminal" --run validate - --sorted --unique
+pass "validate --run accepts a sorted unique stream"
+
+assert_no_temp_files "no temp files remain after successful runs"
+
+assert_fails "validate --run rejects unsorted input" \
+  "$sqliminal" --run validate unsorted --sorted
+assert_fails "validate --run rejects duplicate keys" \
+  "$sqliminal" --run validate dupes --unique
+assert_fails "validate --run rejects a missing relation" \
+  "$sqliminal" --run validate no-such-file --sorted
+
+assert_fails "intersect --run rejects unsorted input" \
+  "$sqliminal" --run intersect unsorted b -o never-written
+assert_fails "except --run rejects unsorted input" \
+  "$sqliminal" --run except unsorted b -o never-written
+assert_fails "join --run rejects input unsorted by key" \
+  "$sqliminal" --run join unsorted b --fields 1.1 -o never-written
+test ! -f never-written
+pass "failed runs do not materialize output"
+
+assert_fails "two-input operations reject stdin on both sides" \
+  "$sqliminal" intersect - -
+assert_fails "select rejects non-numeric fields" \
+  "$sqliminal" select hosts.tsv --fields hostname
+assert_fails "order rejects non-numeric keys" \
+  "$sqliminal" order hosts.tsv --by role
+assert_fails "join rejects injected key arguments" \
+  "$sqliminal" join a b --left-key '1 -k9' --fields 1.1
+assert_fails "count-by rejects injected field arguments" \
+  "$sqliminal" count-by a --field '1 }; system("id"); {'
+assert_fails "limit rejects negative row counts" \
+  "$sqliminal" limit hosts.tsv --rows -1

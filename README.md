@@ -42,7 +42,7 @@ when designing file-backed workflows.
 | sqliminal concept | SQL-ish syntax | POSIX CLI shape |
 | --- | --- | --- |
 | `validate` | check table constraints | `test`, `awk`, `sort -c`, `uniq -d` |
-| `normalize` | canonical relation form | `grep -v '^$' input \| LC_ALL=C sort -u` |
+| `normalize` | canonical relation form | `awk '/./' input \| LC_ALL=C sort -u` |
 | `sort` | key ordering | `LC_ALL=C sort -t "$tab" -k1,1` |
 | `distinct` | `SELECT DISTINCT row FROM t` | `LC_ALL=C sort -u t` |
 | `union` | `SELECT ... UNION SELECT ...` | `cat a b \| LC_ALL=C sort -u` |

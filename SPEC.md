@@ -543,8 +543,12 @@ re-sorting by key.
 For a one-column set relation, it may be equivalent to:
 
 ```sh
-grep -v '^$' hosts | LC_ALL=C sort -u
+awk '/./' hosts | LC_ALL=C sort -u
 ```
+
+`awk '/./'` is preferred over `grep -v '^$'` because grep exits nonzero when
+it selects no lines, which turns "normalize an empty relation" into a failure
+under `set -o pipefail`.
 
 For a schema-backed table, it may also:
 

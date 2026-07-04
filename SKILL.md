@@ -76,10 +76,11 @@ Union:
 cat hadoop-workers hbase-workers | LC_ALL=C sort -u > all-workers
 ```
 
-Normalize a one-column set:
+Normalize a one-column set (`awk '/./'` drops empty lines but, unlike
+`grep -v '^$'`, still exits 0 when the input is empty):
 
 ```sh
-grep -v '^$' raw-hosts | LC_ALL=C sort -u > hosts
+awk '/./' raw-hosts | LC_ALL=C sort -u > hosts
 ```
 
 Project TSV fields:
