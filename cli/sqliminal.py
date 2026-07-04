@@ -13,7 +13,7 @@ import os
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 
@@ -23,13 +23,20 @@ TAB = '"$(printf \'\\t\')"'
 @dataclass(frozen=True)
 class Plan:
     lines: list[str]
+    cleanup: list[str] = field(default_factory=list)
 
     def script(self) -> str:
-        return "\n".join(["set -euo pipefail", *self.lines, ""])
+        return "\n".join(["set -euo pipefail", *self.lines, *self.cleanup, ""])
 
 
 def q(value: str) -> str:
     return shlex.quote(value)
+
+
+def field_number(value: str, context: str) -> str:
+    if not value.isdigit() or int(value) == 0:
+        raise SystemExit(f"{context}: field references must be positive integers")
+    return value
 
 
 def tmp_template(output: str) -> str:
@@ -50,45 +57,51 @@ def emit(command: str, output: str | None) -> list[str]:
     ]
 
 
-def prepare_file_input(path: str, name: str) -> tuple[list[str], str]:
+def prepare_file_input(path: str, name: str) -> tuple[list[str], str, list[str]]:
     if path != "-":
-        return [], q(path)
+        return [], q(path), []
     var = f"{name}_input"
-    return [
-        f"{var}=$(mktemp {q(f'.sqliminal.tmp.{name}.XXXXXX')})",
-        f"cat > \"${var}\"",
-    ], f"\"${var}\""
+    return (
+        [
+            f"{var}=$(mktemp {q(f'.sqliminal.tmp.{name}.XXXXXX')})",
+            f"cat > \"${var}\"",
+        ],
+        f"\"${var}\"",
+        [f"rm -f \"${var}\""],
+    )
 
 
-def prepare_two_inputs(left: str, right: str) -> tuple[list[str], str, str]:
+def prepare_two_inputs(left: str, right: str) -> tuple[list[str], str, str, list[str]]:
     if left == "-" and right == "-":
         raise SystemExit("only one input may be '-' for two-input operations")
-    lines, left_ref = prepare_file_input(left, "left")
-    right_lines, right_ref = prepare_file_input(right, "right")
-    return [*lines, *right_lines], left_ref, right_ref
+    lines, left_ref, left_cleanup = prepare_file_input(left, "left")
+    right_lines, right_ref, right_cleanup = prepare_file_input(right, "right")
+    return [*lines, *right_lines], left_ref, right_ref, [*left_cleanup, *right_cleanup]
 
 
 def compile_intersect(args: argparse.Namespace) -> Plan:
-    setup, left, right = prepare_two_inputs(args.left, args.right)
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
     return Plan(
         [
             *setup,
             f"LC_ALL=C sort -c {left}",
             f"LC_ALL=C sort -c {right}",
             *emit(f"comm -12 {left} {right}", args.output),
-        ]
+        ],
+        cleanup,
     )
 
 
 def compile_except(args: argparse.Namespace) -> Plan:
-    setup, left, right = prepare_two_inputs(args.left, args.right)
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
     return Plan(
         [
             *setup,
             f"LC_ALL=C sort -c {left}",
             f"LC_ALL=C sort -c {right}",
             *emit(f"comm -23 {left} {right}", args.output),
-        ]
+        ],
+        cleanup,
     )
 
 
@@ -113,28 +126,31 @@ def compile_distinct(args: argparse.Namespace) -> Plan:
 
 
 def compile_normalize(args: argparse.Namespace) -> Plan:
-    return Plan(emit(f"grep -v '^$'{input_arg(args.input)} | LC_ALL=C sort -u", args.output))
+    # awk '/./' matches grep -v '^$' semantics but exits 0 on empty input,
+    # so normalizing an empty relation yields an empty relation.
+    return Plan(emit(f"awk '/./'{input_arg(args.input)} | LC_ALL=C sort -u", args.output))
 
 
 def compile_validate(args: argparse.Namespace) -> Plan:
-    setup, input_ref = prepare_file_input(args.input, "validate")
+    setup, input_ref, cleanup = prepare_file_input(args.input, "validate")
     lines = [*setup]
     if args.input != "-":
         lines.append(f"test -f {input_ref}")
     if args.sorted:
         lines.append(f"LC_ALL=C sort -c {input_ref}")
     if args.unique:
-        lines.append(f"! LC_ALL=C sort {input_ref} | uniq -d | grep .")
-    return Plan(lines)
+        # An if with an explicit exit keeps the failure loud regardless of
+        # where this line sits in the plan; a trailing `! pipeline` is exempt
+        # from set -e and would be masked by any lines emitted after it.
+        lines.append(f"if LC_ALL=C sort {input_ref} | uniq -d | grep . >&2; then exit 1; fi")
+    return Plan(lines, cleanup)
 
 
 def compile_select(args: argparse.Namespace) -> Plan:
     fields = [field.strip() for field in args.fields.split(",") if field.strip()]
     if not fields:
         raise SystemExit("select: --fields must name at least one field")
-    if not all(field.isdigit() for field in fields):
-        raise SystemExit("select: this sketch only supports positional fields")
-    prints = ", ".join(f"${field}" for field in fields)
+    prints = ", ".join(f"${field_number(name, 'select')}" for name in fields)
     return Plan(emit(f"awk -F '\\t' 'BEGIN {{ OFS=\"\\t\" }} {{ print {prints} }}'{input_arg(args.input)}", args.output))
 
 
@@ -143,45 +159,52 @@ def compile_where(args: argparse.Namespace) -> Plan:
 
 
 def compile_join(args: argparse.Namespace) -> Plan:
-    setup, left, right = prepare_two_inputs(args.left, args.right)
+    left_key = field_number(args.left_key, "join")
+    right_key = field_number(args.right_key, "join")
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
     return Plan(
         [
             *setup,
-            f"LC_ALL=C sort -c -t {TAB} -k{args.left_key},{args.left_key} {left}",
-            f"LC_ALL=C sort -c -t {TAB} -k{args.right_key},{args.right_key} {right}",
-            *emit(f"join -t {TAB} -1 {args.left_key} -2 {args.right_key} -o {q(args.fields)} {left} {right}", args.output),
-        ]
+            f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
+            f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
+            *emit(f"join -t {TAB} -1 {left_key} -2 {right_key} -o {q(args.fields)} {left} {right}", args.output),
+        ],
+        cleanup,
     )
 
 
 def compile_left_join(args: argparse.Namespace) -> Plan:
-    setup, left, right = prepare_two_inputs(args.left, args.right)
+    left_key = field_number(args.left_key, "left-join")
+    right_key = field_number(args.right_key, "left-join")
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
     return Plan(
         [
             *setup,
-            f"LC_ALL=C sort -c -t {TAB} -k{args.left_key},{args.left_key} {left}",
-            f"LC_ALL=C sort -c -t {TAB} -k{args.right_key},{args.right_key} {right}",
-            *emit(f"join -t {TAB} -1 {args.left_key} -2 {args.right_key} -a 1 -e {q(args.null)} -o {q(args.fields)} {left} {right}", args.output),
-        ]
+            f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
+            f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
+            *emit(f"join -t {TAB} -1 {left_key} -2 {right_key} -a 1 -e {q(args.null)} -o {q(args.fields)} {left} {right}", args.output),
+        ],
+        cleanup,
     )
 
 
 def compile_count_by(args: argparse.Namespace) -> Plan:
-    return Plan(emit(f"awk -F '\\t' '{{ print ${args.field} }}'{input_arg(args.input)} | LC_ALL=C sort | uniq -c", args.output))
+    count_field = field_number(args.field, "count-by")
+    return Plan(emit(f"awk -F '\\t' '{{ print ${count_field} }}'{input_arg(args.input)} | LC_ALL=C sort | uniq -c", args.output))
 
 
 def compile_order(args: argparse.Namespace) -> Plan:
     keys = []
     for key in args.by.split(","):
-        key = key.strip()
-        if not key.isdigit():
-            raise SystemExit("order: this sketch only supports positional fields")
+        key = field_number(key.strip(), "order")
         keys.append(f"-k{key},{key}")
     return Plan(emit(f"LC_ALL=C sort -t {TAB} {' '.join(keys)}{input_arg(args.input)}", args.output))
 
 
 def compile_limit(args: argparse.Namespace) -> Plan:
-    return Plan(emit(f"head -{args.rows}{input_arg(args.input)}", args.output))
+    if args.rows < 0:
+        raise SystemExit("limit: --rows must be zero or greater")
+    return Plan(emit(f"head -n {args.rows}{input_arg(args.input)}", args.output))
 
 
 def build_parser() -> argparse.ArgumentParser:
