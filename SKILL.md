@@ -41,8 +41,8 @@ compiling shell.
 | `intersect` | `comm -12` | sorted inputs required |
 | `except` | `comm -23` | sorted inputs required |
 | `join` | `join` | sorted by join key |
-| `semi-join` | key intersection plus projection | keep left rows with matching keys |
-| `anti-join` | key difference plus projection | keep left rows without matching keys |
+| `semi-join` | `join` with a unique key set | keep left rows with matching keys |
+| `anti-join` | `join -v 1` with a key set | keep left rows without matching keys |
 | `left-join` | `join -a 1 -e <null> -o ...` | planned; use explicit output fields |
 | `unmatched` | `join -v 1` or `join -v 2` | reconciliation/debugging |
 | `select` | `awk` or `cut` | projection |
@@ -107,6 +107,21 @@ Left join:
 
 ```sh
 join -t "$(printf '\t')" -1 1 -2 1 -a 1 -e '-' -o 1.1,1.2,2.2 left.tsv right.tsv > joined.tsv
+```
+
+Semi-join (right side must be a sorted, unique key set; duplicate keys would
+multiply left rows):
+
+```sh
+LC_ALL=C sort -c -t "$(printf '\t')" -k1,1 all-data.tsv
+LC_ALL=C sort -c hadoop-workers
+LC_ALL=C join -t "$(printf '\t')" -1 1 -2 1 all-data.tsv hadoop-workers > worker-rows.tsv
+```
+
+Anti-join (duplicate right keys are harmless here):
+
+```sh
+LC_ALL=C join -t "$(printf '\t')" -1 1 -2 1 -v 1 all-data.tsv hadoop-workers > non-worker-rows.tsv
 ```
 
 Count by field:

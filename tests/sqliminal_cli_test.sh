@@ -182,6 +182,27 @@ assert_file "join --run joins on field one" worker-roles.tsv expected
 cat workers | "$sqliminal" --run join hosts.tsv - --fields 1.1,1.2 > worker-roles-stdout.tsv
 assert_file "join accepts stdin for one side" worker-roles-stdout.tsv expected
 
+"$sqliminal" --run semi-join hosts.tsv workers -o worker-rows.tsv
+cat > expected <<'EOF'
+host-a	worker	main	5.10	-	managed
+host-c	worker	main	5.10	-	decom
+host-d	worker	exp	6.1	-	managed
+EOF
+assert_file "semi-join --run keeps left rows with matching keys" worker-rows.tsv expected
+
+"$sqliminal" --run anti-join hosts.tsv workers -o non-worker-rows.tsv
+cat > expected <<'EOF'
+host-b	master	dev	5.15	T123	managed
+EOF
+assert_file "anti-join --run keeps left rows without matching keys" non-worker-rows.tsv expected
+
+cat workers | "$sqliminal" --run anti-join hosts.tsv - > non-worker-stdout.tsv
+assert_file "anti-join accepts stdin for the key set" non-worker-stdout.tsv expected
+
+cat worker-rows.tsv non-worker-rows.tsv | sort > partition-actual
+sort hosts.tsv > partition-expected
+assert_file "semi-join and anti-join partition the left relation" partition-actual partition-expected
+
 "$sqliminal" --run count-by hosts.tsv --field 3 -o branch-counts
 # POSIX leaves uniq -c count padding unspecified (BSD and GNU differ),
 # so strip leading blanks before comparing.
@@ -257,6 +278,15 @@ assert_fails "except --run rejects unsorted input" \
   "$sqliminal" --run except unsorted b -o never-written
 assert_fails "join --run rejects input unsorted by key" \
   "$sqliminal" --run join unsorted b --fields 1.1 -o never-written
+assert_fails "semi-join --run rejects an unsorted key set" \
+  "$sqliminal" --run semi-join hosts.tsv unsorted -o never-written
+cat workers workers | sort > workers-dupes
+assert_fails "semi-join --run rejects duplicate right keys" \
+  "$sqliminal" --run semi-join hosts.tsv workers-dupes -o never-written
+"$sqliminal" --run anti-join hosts.tsv workers-dupes -o anti-dupes.tsv
+assert_file "anti-join tolerates duplicate right keys" anti-dupes.tsv non-worker-rows.tsv
+assert_fails "semi-join rejects injected key arguments" \
+  "$sqliminal" semi-join hosts.tsv workers --key '1 -k9'
 test ! -f never-written
 pass "failed runs do not materialize output"
 

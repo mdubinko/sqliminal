@@ -279,8 +279,8 @@ join -t "$(printf '\t')" -1 1 -2 1 -o 1.1,1.2 all-data.tsv hadoop-workers
 Supported first-version joins:
 
 - inner join
-- semi-join by intersecting keys
-- anti-join by subtracting keys
+- semi-join with `join` against a unique key set (`comm -12` for key sets)
+- anti-join with `join -v 1` against a key set (`comm -23` for key sets)
 
 Possible later joins:
 
@@ -513,8 +513,8 @@ canonical physical form required by a relation or schema.
 | `intersect` | `INTERSECT` | `comm -12` | requires sorted inputs |
 | `except` | `EXCEPT` / anti-set | `comm -23` | requires sorted inputs |
 | `join` | inner equi-join | `join` | requires inputs sorted by join key |
-| `semi-join` | left rows with matching keys | `comm -12` plus projection | usually key-set based |
-| `anti-join` | left rows without matching keys | `comm -23` plus projection | usually key-set based |
+| `semi-join` | left rows with matching keys | `join` against a key set | right side must be a unique key set; for one-column lefts `comm -12` is equivalent |
+| `anti-join` | left rows without matching keys | `join -v 1` against a key set | duplicate right keys are harmless; for one-column lefts `comm -23` is equivalent |
 | `left-join` | `LEFT JOIN` | `join -a 1 -e <null> -o ...` | planned; useful but more fiddly than inner join |
 | `unmatched` | unmatched rows from one side | `join -v 1` / `join -v 2` | useful for diagnostics and reconciliation |
 | `select` | projection | `awk`, `cut` | selects fields, not rows |

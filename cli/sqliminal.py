@@ -279,7 +279,7 @@ def compile_join(args: argparse.Namespace) -> Plan:
             *setup,
             f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
             f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
-            *emit(f"join -t {TAB} -1 {left_key} -2 {right_key} -o {q(args.fields)} {left} {right}", args.output),
+            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -o {q(args.fields)} {left} {right}", args.output),
         ],
         cleanup,
     )
@@ -294,7 +294,38 @@ def compile_left_join(args: argparse.Namespace) -> Plan:
             *setup,
             f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
             f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
-            *emit(f"join -t {TAB} -1 {left_key} -2 {right_key} -a 1 -e {q(args.null)} -o {q(args.fields)} {left} {right}", args.output),
+            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -a 1 -e {q(args.null)} -o {q(args.fields)} {left} {right}", args.output),
+        ],
+        cleanup,
+    )
+
+
+def compile_semi_join(args: argparse.Namespace) -> Plan:
+    key = field_number(args.key, "semi-join")
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
+    return Plan(
+        [
+            *setup,
+            f"LC_ALL=C sort -c -t {TAB} -k{key},{key} {left}",
+            f"LC_ALL=C sort -c {right}",
+            # Duplicate right keys would multiply left rows, which is inner-join
+            # behavior, not semi-join behavior.
+            f"if uniq -d {right} | grep . >&2; then echo 'semi-join: right key set has duplicate keys' >&2; exit 1; fi",
+            *emit(f"LC_ALL=C join -t {TAB} -1 {key} -2 1 {left} {right}", args.output),
+        ],
+        cleanup,
+    )
+
+
+def compile_anti_join(args: argparse.Namespace) -> Plan:
+    key = field_number(args.key, "anti-join")
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
+    return Plan(
+        [
+            *setup,
+            f"LC_ALL=C sort -c -t {TAB} -k{key},{key} {left}",
+            f"LC_ALL=C sort -c {right}",
+            *emit(f"LC_ALL=C join -t {TAB} -1 {key} -2 1 -v 1 {left} {right}", args.output),
         ],
         cleanup,
     )
@@ -322,7 +353,7 @@ def compile_limit(args: argparse.Namespace) -> Plan:
 
 
 SINGLE_INPUT_PLAN_OPS = {"distinct", "normalize"}
-MULTI_INPUT_PLAN_OPS = {"intersect", "except", "union", "union-all"}
+MULTI_INPUT_PLAN_OPS = {"intersect", "except", "union", "union-all", "semi-join", "anti-join"}
 
 
 @dataclass(frozen=True)
@@ -513,6 +544,13 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("--right-key", default="1")
         subparser.add_argument("--fields", required=True)
         subparser.add_argument("--null", default="-")
+        add_output(subparser)
+
+    for name, compiler in [("semi-join", compile_semi_join), ("anti-join", compile_anti_join)]:
+        subparser = register(name, compiler)
+        subparser.add_argument("left")
+        subparser.add_argument("right")
+        subparser.add_argument("--key", default="1")
         add_output(subparser)
 
     subparser = register("count-by", compile_count_by)

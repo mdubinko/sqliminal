@@ -50,8 +50,8 @@ when designing file-backed workflows.
 | `intersect` | `SELECT ... INTERSECT SELECT ...` | `comm -12 a b` |
 | `except` | `SELECT ... EXCEPT SELECT ...` | `comm -23 a b` |
 | `join` | `FROM a JOIN b ON a.k = b.k` | `join -t "$tab" -1 1 -2 1 a b` |
-| `semi-join` | `WHERE k IN (SELECT k FROM b)` | key projection plus `comm -12` |
-| `anti-join` | `WHERE k NOT IN (SELECT k FROM b)` | key projection plus `comm -23` |
+| `semi-join` | `WHERE k IN (SELECT k FROM b)` | `join -t "$tab" a keys` (unique key set) |
+| `anti-join` | `WHERE k NOT IN (SELECT k FROM b)` | `join -t "$tab" -v 1 a keys` |
 | `left-join` | `FROM a LEFT JOIN b ON a.k = b.k` | `join -a 1 -e '-' -o ... a b` |
 | `unmatched` | rows with no matching key | `join -v 1 a b` or `join -v 2 a b` |
 | `select` | `SELECT col1, col2 FROM t` | `awk -F '\t' '{ print $1, $2 }'` |

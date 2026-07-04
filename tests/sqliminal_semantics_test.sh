@@ -166,6 +166,26 @@ EOF
 join -t "$(printf '\t')" -1 1 -2 1 -v 1 hosts.tsv role_info.tsv > actual
 assert_file "unmatched reports left rows with no right key" actual expected
 
+cat > expected <<'EOF'
+host-a	worker	main	5.10	-	managed
+host-c	worker	main	5.10	-	decom
+host-d	worker	exp	6.1	-	managed
+EOF
+join -t "$(printf '\t')" -1 1 -2 1 hosts.tsv workers > actual
+assert_file "semi-join maps to join against a key set" actual expected
+
+cat > expected <<'EOF'
+host-b	master	dev	5.15	T123	managed
+EOF
+join -t "$(printf '\t')" -1 1 -2 1 -v 1 hosts.tsv workers > actual
+assert_file "anti-join maps to join -v 1 against a key set" actual expected
+
+join -t "$(printf '\t')" -1 1 -2 1 hosts.tsv workers > semi
+join -t "$(printf '\t')" -1 1 -2 1 -v 1 hosts.tsv workers > anti
+cat semi anti | sort > actual
+sort hosts.tsv > expected
+assert_file "property: semi-join and anti-join partition the left relation" actual expected
+
 # POSIX leaves uniq -c count padding unspecified (BSD and GNU differ),
 # so strip leading blanks before comparing.
 cat > expected <<'EOF'
