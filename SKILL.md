@@ -5,6 +5,10 @@ description: Use when designing, explaining, testing, or compiling sqliminal wor
 
 # sqliminal
 
+(Reading this as a human? This file is written for AI agents — see the
+[README](README.md) for orientation and how to install it as a skill. It
+also works as a one-page cheat sheet for the pattern.)
+
 Use this skill to work in the `sqliminal` domain language: SQL-like relational
 operations over plain text files, with no database. If a real `sqliminal`
 executable exists, use it. If it does not, compile `sqliminal <subcommand>`

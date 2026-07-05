@@ -1,3 +1,10 @@
+> **Attribution:** this is a verbatim copy of Dave Beckett's blog post
+> ["Text files as tables"](https://www.dajobe.org/blog/2026/05/01/text-files-as-tables/)
+> (May 1, 2026), archived here for reference because this whole project is a
+> response to it. The text is © Dave Beckett; all rights remain his. If you
+> are Dave and would prefer this copy not live here, it will be removed in
+> favor of the link.
+
 https://www.dajobe.org/blog/2026/05/01/text-files-as-tables/
 
 This is a companion post to Twitter Hadoop Breakfix, Four Years On. That post was about the architecture of the system as a whole. This one is about the particular part that did the most work per line of code: sorted text files, manipulated with comm, join, awk, grep, sort -u.

@@ -1,5 +1,10 @@
 # sqliminal
 
+This is the working design specification. New here? Start with the
+[README](README.md), which explains what sqliminal is (and is not) and
+walks through the tool; this document records the design decisions,
+operation catalog, and testing contract behind it.
+
 `sqliminal` is a small SQL-like processing model for plain text files. It uses no
 database server, no embedded database, and no runtime beyond common command-line
 tools such as `sort`, `comm`, `join`, `awk`, `grep`, `cut`, `paste`, `sed`,
