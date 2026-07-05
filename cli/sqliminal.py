@@ -112,20 +112,27 @@ def parse_schema_file(path: str) -> Schema:
     return build_schema(entries, path)
 
 
-def resolve_schema(args: argparse.Namespace) -> Schema | None:
-    text = getattr(args, "schema", None)
-    path = getattr(args, "schema_file", None)
+def schema_from_options(text: str | None, path: str | None, stdin_taken: bool, label: str) -> Schema | None:
     if text and path:
-        raise SystemExit("use either --schema or --schema-file, not both")
+        raise SystemExit(f"use either --{label} or --{label}-file, not both")
     if text == "-":
-        if getattr(args, "input", None) == "-":
-            raise SystemExit("--schema - and input - cannot both read standard input")
+        if stdin_taken:
+            raise SystemExit(f"--{label} - and a - input cannot both read standard input")
         text = sys.stdin.read()
     if text:
         return parse_schema_string(text)
     if path:
         return parse_schema_file(path)
     return None
+
+
+def resolve_schema(args: argparse.Namespace) -> Schema | None:
+    return schema_from_options(
+        getattr(args, "schema", None),
+        getattr(args, "schema_file", None),
+        getattr(args, "input", None) == "-",
+        "schema",
+    )
 
 
 def field_ref(name: str, schema: Schema | None, context: str) -> str:
@@ -270,31 +277,69 @@ def compile_where(args: argparse.Namespace) -> Plan:
     return Plan(emit(f"awk -F '\\t' {q(expr + ' { print $0 }')}{input_arg(args.input)}", args.output))
 
 
+def join_output_fields(spec: str, left_schema: Schema | None, right_schema: Schema | None, context: str) -> str:
+    resolved = []
+    for item in spec.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if item == "0":
+            resolved.append("0")
+            continue
+        side, separator, name = item.partition(".")
+        if not separator or not name:
+            raise SystemExit(f"{context}: --fields entries must look like 1.2, left.name, or 0")
+        if side in ("1", "left"):
+            resolved.append(f"1.{field_ref(name, left_schema, context)}")
+        elif side in ("2", "right"):
+            resolved.append(f"2.{field_ref(name, right_schema, context)}")
+        else:
+            raise SystemExit(f"{context}: --fields side must be 1/left or 2/right, got '{item}'")
+    if not resolved:
+        raise SystemExit(f"{context}: --fields must name at least one field")
+    return ",".join(resolved)
+
+
+def resolve_join_args(args: argparse.Namespace, context: str) -> tuple[str, str, str]:
+    stdin_taken = args.left == "-" or args.right == "-"
+    left_schema = schema_from_options(args.schema, args.schema_file, stdin_taken, "schema")
+    right_schema = schema_from_options(args.right_schema, args.right_schema_file, stdin_taken, "right-schema")
+    if args.on:
+        if args.left_key or args.right_key:
+            raise SystemExit(f"{context}: use --on or --left-key/--right-key, not both")
+        left_key = field_ref(args.on, left_schema, context)
+        # Without a right schema the right side is treated as a key set.
+        right_key = field_ref(args.on, right_schema, context) if right_schema else "1"
+    else:
+        left_key = field_number(args.left_key or "1", context)
+        right_key = field_number(args.right_key or "1", context)
+    fields = join_output_fields(args.fields, left_schema, right_schema, context)
+    return left_key, right_key, fields
+
+
 def compile_join(args: argparse.Namespace) -> Plan:
-    left_key = field_number(args.left_key, "join")
-    right_key = field_number(args.right_key, "join")
+    left_key, right_key, fields = resolve_join_args(args, "join")
     setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
     return Plan(
         [
             *setup,
             f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
             f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
-            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -o {q(args.fields)} {left} {right}", args.output),
+            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -o {fields} {left} {right}", args.output),
         ],
         cleanup,
     )
 
 
 def compile_left_join(args: argparse.Namespace) -> Plan:
-    left_key = field_number(args.left_key, "left-join")
-    right_key = field_number(args.right_key, "left-join")
+    left_key, right_key, fields = resolve_join_args(args, "left-join")
     setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
     return Plan(
         [
             *setup,
             f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
             f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
-            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -a 1 -e {q(args.null)} -o {q(args.fields)} {left} {right}", args.output),
+            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -a 1 -e {q(args.null)} -o {fields} {left} {right}", args.output),
         ],
         cleanup,
     )
@@ -540,10 +585,14 @@ def build_parser() -> argparse.ArgumentParser:
         subparser = register(name, compiler)
         subparser.add_argument("left")
         subparser.add_argument("right")
-        subparser.add_argument("--left-key", default="1")
-        subparser.add_argument("--right-key", default="1")
+        subparser.add_argument("--on", help="join key as a schema field name (right side defaults to a key set)")
+        subparser.add_argument("--left-key")
+        subparser.add_argument("--right-key")
         subparser.add_argument("--fields", required=True)
         subparser.add_argument("--null", default="-")
+        add_schema(subparser)
+        subparser.add_argument("--right-schema", help="inline schema for the right relation")
+        subparser.add_argument("--right-schema-file", help="schema file for the right relation")
         add_output(subparser)
 
     for name, compiler in [("semi-join", compile_semi_join), ("anti-join", compile_anti_join)]:

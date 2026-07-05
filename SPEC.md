@@ -683,8 +683,9 @@ Join:
 
 ```sh
 sqliminal join all-data.tsv hadoop-workers \
+  --schema-file all-data.schema \
   --on hostname \
-  --fields all-data.hostname,all-data.role \
+  --fields left.hostname,left.role \
   -o hadoop-workers-role.tsv
 ```
 

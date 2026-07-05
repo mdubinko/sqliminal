@@ -422,3 +422,41 @@ assert_fails "non-tab delimiters are rejected" \
   "$sqliminal" select hosts.tsv --schema 'fields=a,b; delimiter=comma' --fields a
 assert_fails "schema key must be a declared field" \
   "$sqliminal" select hosts.tsv --schema 'fields=a,b; key=c' --fields a
+
+"$sqliminal" --run join hosts.tsv role_info.tsv --on hostname \
+  --schema "$schema" --right-schema 'fields=hostname,rack' \
+  --fields left.hostname,left.role,right.rack -o joined-named.tsv
+cat > expected <<'EOF'
+host-a	worker	rack-1
+host-b	master	rack-2
+EOF
+assert_file "join --on resolves keys and fields through schemas" joined-named.tsv expected
+
+"$sqliminal" --run left-join hosts.tsv role_info.tsv --on hostname \
+  --schema "$schema" --right-schema 'fields=hostname,rack' \
+  --fields left.hostname,right.rack -o lj-named.tsv
+cat > expected <<'EOF'
+host-a	rack-1
+host-b	rack-2
+host-c	-
+host-d	-
+EOF
+assert_file "left-join --on fills missing right fields via schemas" lj-named.tsv expected
+
+"$sqliminal" --run join hosts.tsv workers --on hostname --schema "$schema" \
+  --fields 1.1,1.2 -o on-keyset.tsv
+cat > expected <<'EOF'
+host-a	worker
+host-c	worker
+host-d	worker
+EOF
+assert_file "join --on treats a schemaless right side as a key set" on-keyset.tsv expected
+
+assert_fails "join rejects --on combined with explicit keys" \
+  "$sqliminal" join hosts.tsv workers --on hostname --left-key 1 --schema "$schema" --fields 1.1
+assert_fails "join --on requires a schema for named keys" \
+  "$sqliminal" join hosts.tsv workers --on hostname --fields 1.1
+assert_fails "join rejects unknown --fields sides" \
+  "$sqliminal" join hosts.tsv workers --fields 3.1
+assert_fails "join rejects named right fields without a right schema" \
+  "$sqliminal" join hosts.tsv role_info.tsv --schema "$schema" --fields left.hostname,right.rack

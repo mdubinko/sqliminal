@@ -204,6 +204,16 @@ python3 cli/sqliminal.py --run join hosts.tsv workers \
 cat worker-summary.tsv
 ```
 
+Or schema-aware, joining by name. `--fields` sides are `left`/`right` (or
+`1`/`2`), and a right side without a schema is treated as a key set:
+
+```sh
+python3 cli/sqliminal.py --run join hosts.tsv workers \
+  --schema "$schema" --on hostname \
+  --fields left.hostname,left.role,left.branch \
+  -o worker-summary.tsv
+```
+
 Output:
 
 ```text
