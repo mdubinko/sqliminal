@@ -460,3 +460,28 @@ assert_fails "join rejects unknown --fields sides" \
   "$sqliminal" join hosts.tsv workers --fields 3.1
 assert_fails "join rejects named right fields without a right schema" \
   "$sqliminal" join hosts.tsv role_info.tsv --schema "$schema" --fields left.hostname,right.rack
+
+"$sqliminal" --run distinct dupes -o force-out
+assert_fails "refuses to overwrite an existing output" \
+  "$sqliminal" --run distinct dupes -o force-out
+"$sqliminal" --run --force distinct dupes -o force-out
+pass "--force allows overwriting an existing output"
+
+mkdir -p subdir
+"$sqliminal" distinct dupes -o subdir/nested-out > nested-plan
+grep -F 'mktemp subdir/.sqliminal.tmp.nested-out.XXXXXX' nested-plan >/dev/null
+pass "temp files are created in the output's directory"
+"$sqliminal" --run distinct dupes -o subdir/nested-out
+test -s subdir/nested-out
+assert_no_temp_files "no temp files remain in the working directory after a nested-output run"
+
+"$sqliminal" --explain intersect a - -o explained-out < b > explain-plan
+grep '^# check: input is sorted$' explain-plan >/dev/null
+grep '^# check: do not overwrite an existing output (use --force)$' explain-plan >/dev/null
+grep '^# stage the output in a temp file beside the target' explain-plan >/dev/null
+grep '^# materialize stdin to a temp file' explain-plan >/dev/null
+grep '^# remove stdin temp files on success$' explain-plan >/dev/null
+pass "explain annotates checks, staging, and cleanup"
+
+assert_fails "run and explain are mutually exclusive" \
+  "$sqliminal" --run --explain distinct dupes

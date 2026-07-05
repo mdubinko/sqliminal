@@ -208,11 +208,14 @@ Or schema-aware, joining by name. `--fields` sides are `left`/`right` (or
 `1`/`2`), and a right side without a schema is treated as a key set:
 
 ```sh
-python3 cli/sqliminal.py --run join hosts.tsv workers \
+python3 cli/sqliminal.py --run --force join hosts.tsv workers \
   --schema "$schema" --on hostname \
   --fields left.hostname,left.role,left.branch \
   -o worker-summary.tsv
 ```
+
+`--force` is needed here because the file already exists: plans refuse to
+overwrite an existing output without it.
 
 Output:
 
@@ -245,6 +248,10 @@ python3 cli/sqliminal.py join hosts.tsv workers --fields 1.1,1.2,1.3 -o worker-s
 
 The prototype prints the generated shell plan. That keeps the compiled form
 visible, reviewable, and easy to paste into a normal Unix pipeline.
+`--explain` prints the same plan with a comment above each validation,
+staging, and cleanup line. Durable outputs are staged in a temp file inside
+the output's own directory (so the final `mv` is atomic) and are never
+overwritten unless `--force` is passed.
 
 Use it in a pipeline by omitting `-o` and using `-` for standard input:
 

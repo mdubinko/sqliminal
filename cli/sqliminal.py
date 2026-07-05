@@ -21,13 +21,42 @@ from typing import Callable
 TAB = '"$(printf \'\\t\')"'
 
 
+def annotate_line(line: str) -> str | None:
+    if line.startswith("test ! -e"):
+        return "# check: do not overwrite an existing output (use --force)"
+    if line.startswith("test -f"):
+        return "# check: input file exists"
+    if "sort -c" in line:
+        if "-k" in line:
+            return "# check: input is sorted by the join key"
+        return "# check: input is sorted"
+    if "uniq -d" in line:
+        return "# check: keys are unique"
+    if line.startswith("tmp=$(mktemp"):
+        return "# stage the output in a temp file beside the target, then publish atomically"
+    if "=$(mktemp" in line:
+        return "# materialize stdin to a temp file so it can be validated"
+    if line.startswith("rm -f"):
+        return "# remove stdin temp files on success"
+    return None
+
+
 @dataclass(frozen=True)
 class Plan:
     lines: list[str]
     cleanup: list[str] = field(default_factory=list)
 
-    def script(self) -> str:
-        return "\n".join(["set -euo pipefail", *self.lines, *self.cleanup, ""])
+    def script(self, explain: bool = False) -> str:
+        body = [*self.lines, *self.cleanup]
+        if explain:
+            annotated = []
+            for line in body:
+                comment = annotate_line(line)
+                if comment:
+                    annotated.append(comment)
+                annotated.append(line)
+            body = annotated
+        return "\n".join(["set -euo pipefail", *body, ""])
 
 
 def q(value: str) -> str:
@@ -156,17 +185,27 @@ def substitute_expr_fields(expr: str, schema: Schema) -> str:
 
 
 def tmp_template(output: str) -> str:
-    return f".sqliminal.tmp.{os.path.basename(output)}.XXXXXX"
+    # The temp file lives in the output's directory so the final mv cannot
+    # cross a filesystem boundary and stays atomic.
+    directory = os.path.dirname(output)
+    template = f".sqliminal.tmp.{os.path.basename(output)}.XXXXXX"
+    return os.path.join(directory, template) if directory else template
 
 
 def input_arg(path: str) -> str:
     return "" if path == "-" else f" {q(path)}"
 
 
-def emit(command: str, output: str | None) -> list[str]:
+def emit(command: str, args: argparse.Namespace) -> list[str]:
+    output = args.output
     if output is None:
         return [command]
+    lines = []
+    if not args.force:
+        message = f"sqliminal: refusing to overwrite {output} (use --force)"
+        lines.append(f"test ! -e {q(output)} || {{ echo {q(message)} >&2; exit 1; }}")
     return [
+        *lines,
         f"tmp=$(mktemp {q(tmp_template(output))})",
         f"{command} > \"$tmp\"",
         f"mv \"$tmp\" {q(output)}",
@@ -202,7 +241,7 @@ def compile_intersect(args: argparse.Namespace) -> Plan:
             *setup,
             f"LC_ALL=C sort -c {left}",
             f"LC_ALL=C sort -c {right}",
-            *emit(f"comm -12 {left} {right}", args.output),
+            *emit(f"comm -12 {left} {right}", args),
         ],
         cleanup,
     )
@@ -215,7 +254,7 @@ def compile_except(args: argparse.Namespace) -> Plan:
             *setup,
             f"LC_ALL=C sort -c {left}",
             f"LC_ALL=C sort -c {right}",
-            *emit(f"comm -23 {left} {right}", args.output),
+            *emit(f"comm -23 {left} {right}", args),
         ],
         cleanup,
     )
@@ -226,7 +265,7 @@ def compile_union(args: argparse.Namespace) -> Plan:
     cat = "cat" if "-" in args.inputs and not inputs else f"cat {inputs}"
     if "-" in args.inputs and inputs:
         cat = f"cat {inputs} -"
-    return Plan(emit(f"{cat} | LC_ALL=C sort -u", args.output))
+    return Plan(emit(f"{cat} | LC_ALL=C sort -u", args))
 
 
 def compile_union_all(args: argparse.Namespace) -> Plan:
@@ -234,17 +273,17 @@ def compile_union_all(args: argparse.Namespace) -> Plan:
     cat = "cat" if "-" in args.inputs and not inputs else f"cat {inputs}"
     if "-" in args.inputs and inputs:
         cat = f"cat {inputs} -"
-    return Plan(emit(cat, args.output))
+    return Plan(emit(cat, args))
 
 
 def compile_distinct(args: argparse.Namespace) -> Plan:
-    return Plan(emit(f"LC_ALL=C sort -u{input_arg(args.input)}", args.output))
+    return Plan(emit(f"LC_ALL=C sort -u{input_arg(args.input)}", args))
 
 
 def compile_normalize(args: argparse.Namespace) -> Plan:
     # awk '/./' matches grep -v '^$' semantics but exits 0 on empty input,
     # so normalizing an empty relation yields an empty relation.
-    return Plan(emit(f"awk '/./'{input_arg(args.input)} | LC_ALL=C sort -u", args.output))
+    return Plan(emit(f"awk '/./'{input_arg(args.input)} | LC_ALL=C sort -u", args))
 
 
 def compile_validate(args: argparse.Namespace) -> Plan:
@@ -268,13 +307,13 @@ def compile_select(args: argparse.Namespace) -> Plan:
     if not fields:
         raise SystemExit("select: --fields must name at least one field")
     prints = ", ".join(f"${field_ref(name, schema, 'select')}" for name in fields)
-    return Plan(emit(f"awk -F '\\t' 'BEGIN {{ OFS=\"\\t\" }} {{ print {prints} }}'{input_arg(args.input)}", args.output))
+    return Plan(emit(f"awk -F '\\t' 'BEGIN {{ OFS=\"\\t\" }} {{ print {prints} }}'{input_arg(args.input)}", args))
 
 
 def compile_where(args: argparse.Namespace) -> Plan:
     schema = resolve_schema(args)
     expr = substitute_expr_fields(args.expr, schema) if schema else args.expr
-    return Plan(emit(f"awk -F '\\t' {q(expr + ' { print $0 }')}{input_arg(args.input)}", args.output))
+    return Plan(emit(f"awk -F '\\t' {q(expr + ' { print $0 }')}{input_arg(args.input)}", args))
 
 
 def join_output_fields(spec: str, left_schema: Schema | None, right_schema: Schema | None, context: str) -> str:
@@ -325,7 +364,7 @@ def compile_join(args: argparse.Namespace) -> Plan:
             *setup,
             f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
             f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
-            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -o {fields} {left} {right}", args.output),
+            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -o {fields} {left} {right}", args),
         ],
         cleanup,
     )
@@ -339,7 +378,7 @@ def compile_left_join(args: argparse.Namespace) -> Plan:
             *setup,
             f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
             f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
-            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -a 1 -e {q(args.null)} -o {fields} {left} {right}", args.output),
+            *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -a 1 -e {q(args.null)} -o {fields} {left} {right}", args),
         ],
         cleanup,
     )
@@ -356,7 +395,7 @@ def compile_semi_join(args: argparse.Namespace) -> Plan:
             # Duplicate right keys would multiply left rows, which is inner-join
             # behavior, not semi-join behavior.
             f"if uniq -d {right} | grep . >&2; then echo 'semi-join: right key set has duplicate keys' >&2; exit 1; fi",
-            *emit(f"LC_ALL=C join -t {TAB} -1 {key} -2 1 {left} {right}", args.output),
+            *emit(f"LC_ALL=C join -t {TAB} -1 {key} -2 1 {left} {right}", args),
         ],
         cleanup,
     )
@@ -370,7 +409,7 @@ def compile_anti_join(args: argparse.Namespace) -> Plan:
             *setup,
             f"LC_ALL=C sort -c -t {TAB} -k{key},{key} {left}",
             f"LC_ALL=C sort -c {right}",
-            *emit(f"LC_ALL=C join -t {TAB} -1 {key} -2 1 -v 1 {left} {right}", args.output),
+            *emit(f"LC_ALL=C join -t {TAB} -1 {key} -2 1 -v 1 {left} {right}", args),
         ],
         cleanup,
     )
@@ -379,7 +418,7 @@ def compile_anti_join(args: argparse.Namespace) -> Plan:
 def compile_count_by(args: argparse.Namespace) -> Plan:
     schema = resolve_schema(args)
     count_field = field_ref(args.field, schema, "count-by")
-    return Plan(emit(f"awk -F '\\t' '{{ print ${count_field} }}'{input_arg(args.input)} | LC_ALL=C sort | uniq -c", args.output))
+    return Plan(emit(f"awk -F '\\t' '{{ print ${count_field} }}'{input_arg(args.input)} | LC_ALL=C sort | uniq -c", args))
 
 
 def compile_order(args: argparse.Namespace) -> Plan:
@@ -388,13 +427,13 @@ def compile_order(args: argparse.Namespace) -> Plan:
     for key in args.by.split(","):
         key = field_ref(key.strip(), schema, "order")
         keys.append(f"-k{key},{key}")
-    return Plan(emit(f"LC_ALL=C sort -t {TAB} {' '.join(keys)}{input_arg(args.input)}", args.output))
+    return Plan(emit(f"LC_ALL=C sort -t {TAB} {' '.join(keys)}{input_arg(args.input)}", args))
 
 
 def compile_limit(args: argparse.Namespace) -> Plan:
     if args.rows < 0:
         raise SystemExit("limit: --rows must be zero or greater")
-    return Plan(emit(f"head -n {args.rows}{input_arg(args.input)}", args.output))
+    return Plan(emit(f"head -n {args.rows}{input_arg(args.input)}", args))
 
 
 SINGLE_INPUT_PLAN_OPS = {"distinct", "normalize"}
@@ -530,7 +569,10 @@ def run_pc(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sqliminal")
-    parser.add_argument("--run", action="store_true", help="execute the compiled shell")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--run", action="store_true", help="execute the compiled shell")
+    mode.add_argument("--explain", action="store_true", help="print the plan with explanatory comments")
+    parser.add_argument("--force", action="store_true", help="allow overwriting an existing output")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     def add_output(subparser: argparse.ArgumentParser) -> None:
@@ -633,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:
     if action is not None:
         return action(args)
     plan = args.compiler(args)
-    script = plan.script()
+    script = plan.script(explain=args.explain)
     if args.run:
         return subprocess.run(["bash", "-c", script], check=False).returncode
     sys.stdout.write(script)
