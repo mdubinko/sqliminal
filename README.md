@@ -324,6 +324,9 @@ This repository currently contains:
   tests for the core operation mappings
 - [tests/sqliminal_cli_test.sh](tests/sqliminal_cli_test.sh), tests for the
   prototype compiler
+- [tests/sqliminal_sqlite_parity_test.sh](tests/sqliminal_sqlite_parity_test.sh),
+  parity tests that compare each operation with the SQL it approximates,
+  using SQLite as a dev-time referee (skipped if `sqlite3` is absent)
 - [Dave_Beckett_posting.md](Dave_Beckett_posting.md), the local copy of the
   motivating post
 
@@ -332,4 +335,5 @@ Run the current semantic tests with:
 ```sh
 sh tests/sqliminal_semantics_test.sh
 sh tests/sqliminal_cli_test.sh
+sh tests/sqliminal_sqlite_parity_test.sh
 ```

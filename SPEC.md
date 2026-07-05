@@ -1276,19 +1276,37 @@ Golden tests should cover:
 The expected files should be committed as plain text. Test output should be
 compared byte-for-byte under a fixed locale, preferably `LC_ALL=C`.
 
-### SQLite Oracle Tests
+### SQLite Parity Tests
 
-SQLite should not be a runtime dependency, but it is useful as a test oracle.
+SQLite should not be a runtime dependency, but it is useful as a dev-time
+referee: for operations that claim SQL-like semantics, run the equivalent SQL
+and require the outputs to match.
 
-For operations that claim SQL-like semantics, tests may:
+Parity tests, implemented in `tests/sqliminal_sqlite_parity_test.sh`:
 
 - load fixture files into temporary SQLite tables
 - run the equivalent SQL query
 - normalize output delimiters, ordering, and null sentinels
-- compare the result with the `sqliminal` output
+- compare the result with the `sqliminal` output byte for byte
+- skip cleanly when `sqlite3` is not installed
 
 This is especially useful for joins, grouping, set operations, and null sentinel
-behavior. It also forces every intentional divergence from SQL to be explicit.
+behavior. It also forces every intentional divergence from SQL to be explicit:
+where the two disagree, the suite pins both behaviors so a silent change on
+either side fails the test.
+
+### Documented Divergences from SQL
+
+The parity suite pins these intentional divergences:
+
+- `intersect` and `except` have multiset semantics. `comm -12` pairs
+  duplicates off (the count of a common line is the minimum of the two
+  counts) and `comm -23` subtracts counts, while SQL `INTERSECT` and
+  `EXCEPT` deduplicate. Normalize inputs to unique key sets first when SQL
+  set semantics are required.
+- All ordering is bytewise text ordering under `LC_ALL=C`. `10` sorts before
+  `9`; SQL `ORDER BY` on a numeric column sorts numerically. There are no
+  numeric types anywhere in the model.
 
 ### Validation Tests
 

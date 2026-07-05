@@ -209,7 +209,10 @@ Before changing the operation mappings, run:
 
 ```sh
 sh tests/sqliminal_semantics_test.sh
+sh tests/sqliminal_sqlite_parity_test.sh
 ```
 
-Use SQLite only as a test oracle or an explicit escape hatch, not as the runtime
-engine for sqliminal workflows.
+Use SQLite only as a parity-test referee or an explicit escape hatch, not as
+the runtime engine for sqliminal workflows. Remember the documented
+divergences: `intersect`/`except` are multiset operations, and all ordering
+is bytewise text ordering.
