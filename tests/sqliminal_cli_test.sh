@@ -483,5 +483,55 @@ grep '^# materialize stdin to a temp file' explain-plan >/dev/null
 grep '^# remove stdin temp files on success$' explain-plan >/dev/null
 pass "explain annotates checks, staging, and cleanup"
 
+"$sqliminal" intersect a b -S > assume-plan
+if grep 'sort -c' assume-plan >/dev/null; then
+  fail "--assume-sorted drops the sort -c checks"
+fi
+grep '^# sortedness assumed (--assume-sorted), not checked$' assume-plan >/dev/null
+pass "--assume-sorted drops the sort -c checks and records the assumption"
+
+"$sqliminal" intersect a - --assume-sorted > assume-stream-plan
+if grep 'mktemp' assume-stream-plan >/dev/null; then
+  fail "--assume-sorted streams stdin without temp staging"
+fi
+grep -F 'comm -12 a -' assume-stream-plan >/dev/null
+pass "--assume-sorted streams stdin without temp staging"
+
+cat b | "$sqliminal" --run intersect a - -S > assume-stdout
+cat > expected <<'EOF'
+bravo
+echo
+EOF
+assert_file "intersect --assume-sorted streams stdin end to end" assume-stdout expected
+
+"$sqliminal" --run except a b | "$sqliminal" --run intersect - a -S > chained
+cat > expected <<'EOF'
+alpha
+charlie
+EOF
+assert_file "set-op outputs chain under --assume-sorted without re-sorting" chained expected
+
+cat workers | "$sqliminal" --run join hosts.tsv - --fields 1.1,1.2 -S > assume-join.tsv
+cat > expected <<'EOF'
+host-a	worker
+host-c	worker
+host-d	worker
+EOF
+assert_file "join --assume-sorted streams the right side" assume-join.tsv expected
+
+cat workers | "$sqliminal" --run anti-join hosts.tsv - -S > anti-assume.tsv
+assert_file "anti-join --assume-sorted streams the key set" anti-assume.tsv non-worker-rows.tsv
+
+assert_no_temp_files "no temp files remain after --assume-sorted runs"
+
+"$sqliminal" semi-join hosts.tsv - -S > semi-assume-plan
+grep 'mktemp' semi-assume-plan >/dev/null
+pass "semi-join still stages a stdin key set for the duplicate-key check"
+
+assert_fails "semi-join --assume-sorted still rejects duplicate right keys" \
+  sh -c 'exec "$0" --run semi-join hosts.tsv - -S < workers-dupes' "$sqliminal"
+# The failed run leaves its staged temp file inspectable by design.
+rm -f .sqliminal.tmp.right.*
+
 assert_fails "run and explain are mutually exclusive" \
   "$sqliminal" --run --explain distinct dupes

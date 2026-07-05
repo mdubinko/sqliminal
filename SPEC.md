@@ -538,6 +538,10 @@ canonical physical form required by a relation or schema.
 | `explain` | show plan | generated shell/comments | may be a global flag or subcommand |
 | `compile` | emit executable shell | generated shell | may be a global flag or subcommand |
 
+The operations that require sorted input check it with `sort -c` by default;
+`-S` / `--assume-sorted` skips the checks and lets a stdin input stream (see
+Sortedness in Pipelines).
+
 `sort` and `order` are intentionally distinct. `sort` prepares or preserves a
 relation's declared key ordering. `order` is presentation-oriented and may
 produce an output that is no longer safe as input to `comm` or `join` without
@@ -750,7 +754,8 @@ head -20 all-data.tsv > first-20.tsv
 
 The CLI should default to safety over convenience:
 
-- validate sorted inputs before `comm` and `join`
+- validate sorted inputs before `comm` and `join`, unless the caller
+  explicitly accepts the risk with `-S` / `--assume-sorted`
 - write to a temporary file, then rename into place on success
 - refuse to overwrite an existing output unless `--force` is passed
 - preserve `LC_ALL=C` for sort-sensitive operations
@@ -883,9 +888,26 @@ For stream inputs, `sqliminal` has three reasonable choices:
   operation
 - require `--assume-sorted` and trust the caller
 
-The safe default should be to sort or materialize streams when an operation
-requires sorted input. `--assume-sorted` is useful for advanced callers, but it
-should be visibly named because it bypasses an important safety check.
+The implementation does the second by default and offers the third as
+`-S` / `--assume-sorted` on every order-dependent subcommand (`intersect`,
+`except`, `join`, `left-join`, `semi-join`, `anti-join`). The flag does not
+change the ordering contract — inputs must be sorted either way — it changes
+whether the contract is enforced or assumed. A plan compiled with the flag
+contains no `sort -c` lines and records the assumption as a comment
+(`# sortedness assumed (--assume-sorted), not checked`), so an inspected plan
+never looks like a checked one.
+
+The check is also what forces a stream to be materialized: a pipe cannot be
+checked and then re-read. Under `--assume-sorted` a `-` input is therefore
+passed directly to `comm` or `join` with no temp staging, and chained
+sqliminal commands stream end to end. The one exception is the right side of
+`semi-join`, which is read twice (once by the duplicate-key check, once by
+the join) and is still staged; the duplicate-key check is not a sortedness
+check and `--assume-sorted` does not disable it.
+
+`--assume-sorted` is visibly named because it bypasses the project's central
+safety check: on unsorted input the underlying tools produce
+plausible-looking wrong answers, not errors.
 
 Examples:
 
@@ -896,7 +918,35 @@ sqliminal intersect - responsive -o active-responsive
 ```
 
 In this pipeline, `distinct` produces sorted unique output, so the following
-`intersect` can safely consume it as a sorted stream.
+`intersect` can safely consume it as a sorted stream:
+
+```sh
+sqliminal select all-data.tsv --fields hostname |
+sqliminal distinct |
+sqliminal intersect - responsive -S -o active-responsive
+```
+
+### Output Order Guarantees
+
+`--assume-sorted` is safe exactly when the input's order is guaranteed by
+something outside the plan. The most common guarantee is sqliminal itself:
+
+| Subcommand | Output order |
+| --- | --- |
+| `intersect`, `except` | `LC_ALL=C` whole-line sorted (a subsequence of the sorted inputs) |
+| `union`, `distinct`, `normalize` | `LC_ALL=C` whole-line sorted |
+| `union-all` | input concatenation order; no guarantee |
+| `join`, `left-join` | ordered by the join key; **not** whole-line sorted in general |
+| `semi-join`, `anti-join` | a subsequence of the left relation with the default key (field 1); other keys reorder fields |
+| `select`, `where`, `limit` | input order preserved |
+| `order` | the requested presentation order, which may not be any key order |
+| `count-by` | grouped values in `LC_ALL=C` order, but each line gains a count prefix |
+
+Whole-line `LC_ALL=C` order is what `intersect` and `except` require, so
+their outputs — and those of `union`, `distinct`, and `normalize` — chain
+into further set operations under `--assume-sorted` without re-sorting.
+`join` output generally does not: feeding a join result into a set operation
+needs a `normalize` (or `sort`) in between, with or without the flag.
 
 ### Compiled Shell and Pipes
 

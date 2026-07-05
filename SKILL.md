@@ -27,7 +27,7 @@ compiling shell.
 - Durable intermediate results should be named files.
 - Use `LC_ALL=C` for sort-sensitive operations.
 - Validate sortedness before `comm` and `join`, unless the user explicitly uses
-  `--assume-sorted`.
+  `-S` / `--assume-sorted`.
 - Prefer `normalize` when converting raw input into a canonical relation.
 - Prefer SQLite when the workflow needs complex schemas, typed values, indexes,
   many branches, or full outer joins.
@@ -178,7 +178,19 @@ Support Unix composition:
 - stdout output is composable but carries no sidecar metadata.
 
 For stream inputs to `comm` or `join`, either sort/materialize the stream first
-or require the user to opt into `--assume-sorted`.
+or require the user to opt into `-S` / `--assume-sorted`. With the flag, skip
+the `sort -c` checks and pass a `-` input straight to `comm`/`join` with no
+temp staging, so chained commands stream. Exception: `semi-join` still stages a
+stdin key set, because the duplicate-key check must read it before the join
+does — that check is not a sortedness check and the flag does not disable it.
+
+`-S` is safe exactly when the input order is guaranteed outside the plan —
+usually because it is the output of `intersect`, `except`, `union`,
+`distinct`, or `normalize`, which is always `LC_ALL=C` whole-line sorted.
+`join`/`left-join` output is ordered by the join key but not whole-line
+sorted; `normalize` it before chaining into a set operation. If the
+assumption is wrong, `comm` and `join` produce plausible wrong answers, not
+errors.
 
 ## Workspaces and `pc`
 

@@ -212,9 +212,14 @@ def emit(command: str, args: argparse.Namespace) -> list[str]:
     ]
 
 
-def prepare_file_input(path: str, name: str) -> tuple[list[str], str, list[str]]:
+def prepare_file_input(path: str, name: str, stream: bool = False) -> tuple[list[str], str, list[str]]:
     if path != "-":
         return [], q(path), []
+    if stream:
+        # A trusted stream needs no sort -c pass, and the check is the only
+        # reason stdin is staged (a pipe cannot be checked and then re-read),
+        # so pass '-' straight to comm/join.
+        return [], "-", []
     var = f"{name}_input"
     return (
         [
@@ -226,21 +231,32 @@ def prepare_file_input(path: str, name: str) -> tuple[list[str], str, list[str]]
     )
 
 
-def prepare_two_inputs(left: str, right: str) -> tuple[list[str], str, str, list[str]]:
+def prepare_two_inputs(
+    left: str, right: str, stream_left: bool = False, stream_right: bool = False
+) -> tuple[list[str], str, str, list[str]]:
     if left == "-" and right == "-":
         raise SystemExit("only one input may be '-' for two-input operations")
-    lines, left_ref, left_cleanup = prepare_file_input(left, "left")
-    right_lines, right_ref, right_cleanup = prepare_file_input(right, "right")
+    lines, left_ref, left_cleanup = prepare_file_input(left, "left", stream_left)
+    right_lines, right_ref, right_cleanup = prepare_file_input(right, "right", stream_right)
     return [*lines, *right_lines], left_ref, right_ref, [*left_cleanup, *right_cleanup]
 
 
+ASSUME_SORTED_NOTE = "# sortedness assumed (--assume-sorted), not checked"
+
+
+def sort_checks(args: argparse.Namespace, *checks: str) -> list[str]:
+    if args.assume_sorted:
+        return [ASSUME_SORTED_NOTE]
+    return [*checks]
+
+
 def compile_intersect(args: argparse.Namespace) -> Plan:
-    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
+    stream = args.assume_sorted
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right, stream, stream)
     return Plan(
         [
             *setup,
-            f"LC_ALL=C sort -c {left}",
-            f"LC_ALL=C sort -c {right}",
+            *sort_checks(args, f"LC_ALL=C sort -c {left}", f"LC_ALL=C sort -c {right}"),
             *emit(f"comm -12 {left} {right}", args),
         ],
         cleanup,
@@ -248,12 +264,12 @@ def compile_intersect(args: argparse.Namespace) -> Plan:
 
 
 def compile_except(args: argparse.Namespace) -> Plan:
-    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
+    stream = args.assume_sorted
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right, stream, stream)
     return Plan(
         [
             *setup,
-            f"LC_ALL=C sort -c {left}",
-            f"LC_ALL=C sort -c {right}",
+            *sort_checks(args, f"LC_ALL=C sort -c {left}", f"LC_ALL=C sort -c {right}"),
             *emit(f"comm -23 {left} {right}", args),
         ],
         cleanup,
@@ -358,12 +374,16 @@ def resolve_join_args(args: argparse.Namespace, context: str) -> tuple[str, str,
 
 def compile_join(args: argparse.Namespace) -> Plan:
     left_key, right_key, fields = resolve_join_args(args, "join")
-    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
+    stream = args.assume_sorted
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right, stream, stream)
     return Plan(
         [
             *setup,
-            f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
-            f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
+            *sort_checks(
+                args,
+                f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
+                f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
+            ),
             *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -o {fields} {left} {right}", args),
         ],
         cleanup,
@@ -372,12 +392,16 @@ def compile_join(args: argparse.Namespace) -> Plan:
 
 def compile_left_join(args: argparse.Namespace) -> Plan:
     left_key, right_key, fields = resolve_join_args(args, "left-join")
-    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
+    stream = args.assume_sorted
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right, stream, stream)
     return Plan(
         [
             *setup,
-            f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
-            f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
+            *sort_checks(
+                args,
+                f"LC_ALL=C sort -c -t {TAB} -k{left_key},{left_key} {left}",
+                f"LC_ALL=C sort -c -t {TAB} -k{right_key},{right_key} {right}",
+            ),
             *emit(f"LC_ALL=C join -t {TAB} -1 {left_key} -2 {right_key} -a 1 -e {q(args.null)} -o {fields} {left} {right}", args),
         ],
         cleanup,
@@ -386,12 +410,20 @@ def compile_left_join(args: argparse.Namespace) -> Plan:
 
 def compile_semi_join(args: argparse.Namespace) -> Plan:
     key = field_number(args.key, "semi-join")
-    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
+    # The right side is read twice (duplicate-key check, then join), so a
+    # stdin key set is staged even under --assume-sorted; the duplicate-key
+    # check is not a sortedness check and the flag does not disable it.
+    setup, left, right, cleanup = prepare_two_inputs(
+        args.left, args.right, args.assume_sorted, False
+    )
     return Plan(
         [
             *setup,
-            f"LC_ALL=C sort -c -t {TAB} -k{key},{key} {left}",
-            f"LC_ALL=C sort -c {right}",
+            *sort_checks(
+                args,
+                f"LC_ALL=C sort -c -t {TAB} -k{key},{key} {left}",
+                f"LC_ALL=C sort -c {right}",
+            ),
             # Duplicate right keys would multiply left rows, which is inner-join
             # behavior, not semi-join behavior.
             f"if uniq -d {right} | grep . >&2; then echo 'semi-join: right key set has duplicate keys' >&2; exit 1; fi",
@@ -403,12 +435,16 @@ def compile_semi_join(args: argparse.Namespace) -> Plan:
 
 def compile_anti_join(args: argparse.Namespace) -> Plan:
     key = field_number(args.key, "anti-join")
-    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right)
+    stream = args.assume_sorted
+    setup, left, right, cleanup = prepare_two_inputs(args.left, args.right, stream, stream)
     return Plan(
         [
             *setup,
-            f"LC_ALL=C sort -c -t {TAB} -k{key},{key} {left}",
-            f"LC_ALL=C sort -c {right}",
+            *sort_checks(
+                args,
+                f"LC_ALL=C sort -c -t {TAB} -k{key},{key} {left}",
+                f"LC_ALL=C sort -c {right}",
+            ),
             *emit(f"LC_ALL=C join -t {TAB} -1 {key} -2 1 -v 1 {left} {right}", args),
         ],
         cleanup,
@@ -582,6 +618,14 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("--schema", help="inline schema: 'fields=a,b,c; key=a; delimiter=tab; null=-'")
         subparser.add_argument("--schema-file", help="schema file in the SPEC.md line format")
 
+    def add_assume_sorted(subparser: argparse.ArgumentParser) -> None:
+        subparser.add_argument(
+            "-S",
+            "--assume-sorted",
+            action="store_true",
+            help="trust that inputs are already sorted: skip the sort -c checks and stream stdin",
+        )
+
     def register(name: str, compiler: Callable[[argparse.Namespace], Plan]) -> argparse.ArgumentParser:
         subparser = subparsers.add_parser(name)
         subparser.set_defaults(compiler=compiler)
@@ -591,6 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
         subparser = register(name, compiler)
         subparser.add_argument("left")
         subparser.add_argument("right")
+        add_assume_sorted(subparser)
         add_output(subparser)
 
     subparser = register("union", compile_union)
@@ -635,6 +680,7 @@ def build_parser() -> argparse.ArgumentParser:
         add_schema(subparser)
         subparser.add_argument("--right-schema", help="inline schema for the right relation")
         subparser.add_argument("--right-schema-file", help="schema file for the right relation")
+        add_assume_sorted(subparser)
         add_output(subparser)
 
     for name, compiler in [("semi-join", compile_semi_join), ("anti-join", compile_anti_join)]:
@@ -642,6 +688,7 @@ def build_parser() -> argparse.ArgumentParser:
         subparser.add_argument("left")
         subparser.add_argument("right")
         subparser.add_argument("--key", default="1")
+        add_assume_sorted(subparser)
         add_output(subparser)
 
     subparser = register("count-by", compile_count_by)

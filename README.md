@@ -164,6 +164,26 @@ the protections are compiled into every plan rather than left as advice:
 - `semi-join` rejects duplicate keys in its key set, because duplicates
   would silently multiply rows
 
+The sortedness checks are the default, not a mandate. Every
+order-dependent subcommand also accepts `-S` / `--assume-sorted`, which
+compiles a plan with no `sort -c` lines; the plan records the assumption
+as a comment instead, so an inspected plan never looks like a checked one.
+Use it when sortedness is guaranteed by something outside the plan — most
+often because the input is the output of another sqliminal set operation,
+which is always `LC_ALL=C` sorted. As a bonus, a trusted `-` input is
+passed straight to `comm`/`join` instead of being materialized to a temp
+file first, so chained commands truly stream:
+
+```sh
+python3 cli/sqliminal.py --run except all-hosts excluded |
+python3 cli/sqliminal.py --run intersect - responsive -S -o candidates
+```
+
+The trade-off is exactly the failure mode described above: if the
+assumption is wrong, you get plausible-looking wrong answers, not an
+error. The "Output Order Guarantees" table in [SPEC.md](SPEC.md) lists
+which outputs are safe to chain this way.
+
 Generated plans target `bash` (they use `set -euo pipefail`), which is why
 `--run` invokes bash rather than `sh`.
 
